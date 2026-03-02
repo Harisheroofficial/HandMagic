@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Gesture Controlled 3D Particles</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: sans-serif; }
+        canvas { display: block; position: absolute; top: 0; left: 0; z-index: 1; }
+        
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 10; pointer-events: none;
+            display: flex; flex-direction: column; justify-content: space-between;
+        }
+
+        #info-panel {
+            padding: 20px;
+            color: #00ffcc;
+            text-shadow: 0 0 5px rgba(0,0,0,0.8);
+        }
+
+        /* Start Button Screen */
+        #start-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.8);
+            z-index: 20;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            pointer-events: auto; /* Enable clicks */
+        }
+
+        button {
+            background: #00ffcc; border: none; padding: 15px 40px;
+            font-size: 18px; font-weight: bold; border-radius: 30px;
+            cursor: pointer; box-shadow: 0 0 15px #00ffcc;
+            transition: transform 0.2s;
+        }
+        button:active { transform: scale(0.95); }
+
+        .hidden { display: none !important; }
+        
+        #video-input {
+            position: absolute; top: 0; left: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none;
+        }
+        
+        .instruction { font-size: 14px; margin-bottom: 5px; color: #fff; }
+        #status { font-size: 18px; font-weight: bold; margin-bottom: 10px; color: #00ffcc;}
+        #error-msg { color: #ff3333; margin-top: 20px; max-width: 80%; text-align: center; }
+    </style>
+    <!-- Import Map -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <!-- 3D Canvas Container -->
+    <div id="canvas-container"></div>
+
+    <!-- Start / Permission Screen -->
+    <div id="start-screen">
+        <h1 style="color:white; margin-bottom:10px;">Particle Flow</h1>
+        <p style="color:#aaa; margin-bottom:30px;">Webcam required for hand tracking</p>
+        <button id="start-btn">ALLOW CAMERA & START</button>
+        <div id="error-msg"></div>
+    </div>
+
+    <!-- HUD -->
+    <div id="ui-layer">
+        <div id="info-panel">
+            <div id="status">Waiting for Hand...</div>
+            <div class="instruction">👆 <b>Pinch</b> to Explode</div>
+            <div class="instruction">✊ <b>Fist</b> to Change Shape</div>
+            <div class="instruction">🖐 <b>Move</b> to Rotate/Color</div>
+        </div>
+    </div>
+
+    <video id="video-input" playsinline muted autoplay></video>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm";
+
+        // --- Global Variables ---
+        let handLandmarker = undefined;
+        let isVideoPlaying = false;
+        let currentShapeIndex = 0;
+        let isMorphing = false;
+        let lastFistTrigger = 0;
+        let lastVideoTime = -1;
+
+        // --- 1. Three.js Setup ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 8;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // --- 2. Particle System Setup ---
+        const PARTICLE_COUNT = 12000; // Slightly reduced for mobile safety
+        const PARTICLE_SIZE = 0.08;
+
+        const geometry = new THREE.BufferGeometry();
+        const initialPositions = new Float32Array(PARTICLE_COUNT * 3);
+        const targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+        const randoms = new Float32Array(PARTICLE_COUNT);
+
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const x = (Math.random() - 0.5) * 10;
+            const y = (Math.random() - 0.5) * 10;
+            const z = (Math.random() - 0.5) * 10;
+            initialPositions[i * 3] = x;
+            initialPositions[i * 3 + 1] = y;
+            initialPositions[i * 3 + 2] = z;
+            targetPositions.set([x,y,z], i*3);
+            randoms[i] = Math.random();
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(initialPositions, 3));
+        geometry.setAttribute('targetPosition', new THREE.BufferAttribute(targetPositions, 3));
+        geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 1));
+
+        const material = new THREE.ShaderMaterial({
+            vertexShader: `
+                uniform float uTime;
+                uniform float uMorphFactor;
+                uniform float uExpansion;
+                attribute vec3 targetPosition;
+                attribute float aRandom;
+                varying float vDistance;
+                void main() {
+                    vec3 pos = mix(position, targetPosition, uMorphFactor);
+                    float noise = sin(uTime * 2.0 + aRandom * 10.0) * 0.1;
+                    pos += normalize(pos) * noise;
+                    pos += normalize(pos) * uExpansion * pos.z * 0.5;
+                    vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                    gl_Position = projectionMatrix * mvPosition;
+                    gl_PointSize = (100.0 / -mvPosition.z) * ${PARTICLE_SIZE};
+                    vDistance = length(pos);
+                }
+            `,
+            fragmentShader: `
+                uniform vec3 uColorA;
+                uniform vec3 uColorB;
+                uniform float uTime;
+                varying float vDistance;
+                void main() {
+                    vec2 coord = gl_PointCoord - vec2(0.5);
+                    if(length(coord) > 0.5) discard;
+                    float colorMix = sin(vDistance * 0.5 - uTime) * 0.5 + 0.5;
+                    vec3 finalColor = mix(uColorA, uColorB, colorMix);
+                    float strength = 1.0 - (length(coord) * 2.0);
+                    gl_FragColor = vec4(finalColor, strength * 0.8);
+                }
+            `,
+            uniforms: {
+                uTime: { value: 0 },
+                uMorphFactor: { value: 0 },
+                uExpansion: { value: 0 },
+                uColorA: { value: new THREE.Color(0x00ffff) },
+                uColorB: { value: new THREE.Color(0xff00ff) }
+            },
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particlesMesh = new THREE.Points(geometry, material);
+        scene.add(particlesMesh);
+
+        // --- 3. Shape Generators ---
+        function getSphere(r) {
+            const arr = [];
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos((Math.random() * 2) - 1);
+                arr.push(r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi));
+            }
+            return arr;
+        }
+
+        function getHeart(r) {
+            const arr = [];
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                let t = Math.random() * Math.PI * 2, p = Math.random() * Math.PI;
+                let x = 16 * Math.pow(Math.sin(t), 3);
+                let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                let z = 5 * Math.cos(p) * Math.sin(t);
+                arr.push(x*0.2*r, y*0.2*r, z*0.2*r);
+            }
+            return arr;
+        }
+
+        const shapes = [
+            { name: "Sphere", gen: () => getSphere(4) },
+            { name: "Heart", gen: () => getHeart(4) }
+        ];
+
+        function switchShape(index) {
+            const newPos = shapes[index].gen();
+            geometry.attributes.targetPosition.array.set(newPos);
+            geometry.attributes.targetPosition.needsUpdate = true;
+            material.uniforms.uMorphFactor.value = 0;
+            isMorphing = true;
+            document.getElementById('status').innerText = `Shape: ${shapes[index].name}`;
+        }
+        
+        switchShape(0); // Init
+
+        // --- 4. Animation Loop ---
+        const clock = new THREE.Clock();
+        function animate() {
+            requestAnimationFrame(animate);
+            const time = clock.getElapsedTime();
+            material.uniforms.uTime.value = time;
+
+            if (isMorphing) {
+                material.uniforms.uMorphFactor.value += 0.02;
+                if (material.uniforms.uMorphFactor.value >= 1.0) isMorphing = false;
+            }
+
+            // Default idle animation if no hand
+            if (!handLandmarker || handLandmarker.length === 0) {
+                 particlesMesh.rotation.y += 0.002;
+            }
+
+            if (handLandmarker && isVideoPlaying) detectHands();
+            renderer.render(scene, camera);
+        }
+        animate(); // Start rendering immediately (even before camera)
+
+        // --- 5. MediaPipe & Camera Handling ---
+        
+        // This function is ONLY called when button is clicked
+        async function enableCam() {
+            const btn = document.getElementById("start-btn");
+            const errDiv = document.getElementById("error-msg");
+            
+            btn.innerText = "Loading AI...";
+            btn.disabled = true;
+
+            try {
+                // Initialize MediaPipe Vision
+                const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+                
+                handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                        delegate: "GPU"
+                    },
+                    runningMode: "VIDEO",
+                    numHands: 1
+                });
+
+                // Request Camera Access
+                // FacingMode: "user" ensures front camera on mobile
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { 
+                        facingMode: "user",
+                        width: { ideal: 640 },
+                        height: { ideal: 480 }
+                    } 
+                });
+
+                const video = document.getElementById("video-input");
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    isVideoPlaying = true;
+                    // Hide start screen
+                    document.getElementById("start-screen").classList.add("hidden");
+                });
+
+            } catch (err) {
+                console.error(err);
+                btn.innerText = "Error";
+                if(location.protocol !== 'https:' && location.hostname !== 'localhost') {
+                    errDiv.innerText = "Error: Camera access requires HTTPS.";
+                } else {
+                    errDiv.innerText = "Camera denied. Please reset permissions in browser settings.";
+                }
+            }
+        }
+
+        // Logic for detection
+        function detectHands() {
+            const video = document.getElementById("video-input");
+            if (video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                const results = handLandmarker.detectForVideo(video, performance.now());
+                
+                if (results.landmarks && results.landmarks.length > 0) {
+                    const landmarks = results.landmarks[0];
+                    const thumb = landmarks[4];
+                    const index = landmarks[8];
+                    
+                    // Pinch
+                    const pinch = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+                    const expansion = THREE.MathUtils.mapLinear(pinch, 0.02, 0.2, 0.0, 2.5);
+                    material.uniforms.uExpansion.value = THREE.MathUtils.lerp(material.uniforms.uExpansion.value, expansion, 0.1);
+
+                    // Color/Rot
+                    const wrist = landmarks[0];
+                    material.uniforms.uColorA.value.setHSL(wrist.x, 1.0, 0.5);
+                    particlesMesh.rotation.y += (wrist.y - 0.5) * 0.1;
+                    
+                    // Fist (Shape Switch)
+                    const isFist = landmarks[8].y > landmarks[6].y && landmarks[12].y > landmarks[10].y; 
+                    if (isFist && (Date.now() - lastFistTrigger > 2000)) {
+                        lastFistTrigger = Date.now();
+                        
+                        // Copy target to current position for smooth transition
+                        const tempArr = new Float32Array(geometry.attributes.targetPosition.array);
+                        geometry.attributes.position.array.set(tempArr);
+                        geometry.attributes.position.needsUpdate = true;
+                        
+                        currentShapeIndex = (currentShapeIndex + 1) % shapes.length;
+                        switchShape(currentShapeIndex);
+                    }
+                    document.getElementById('status').innerText = isFist ? "Detected: Fist ✊" : "Detected: Hand 🖐";
+                }
+            }
+        }
+
+        // --- Event Listeners ---
+        document.getElementById("start-btn").addEventListener("click", enableCam);
+        
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+</html>
